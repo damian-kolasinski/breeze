@@ -11,7 +11,7 @@ Add Breeze with Swift Package Manager:
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/damian-kolasinski/breeze.git", branch: "main"),
+    .package(url: "https://github.com/damian-kolasinski/breeze.git", from: "0.1.0"),
 ],
 targets: [
     .target(name: "App", dependencies: [.product(name: "Breeze", package: "breeze")]),
