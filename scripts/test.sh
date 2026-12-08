@@ -25,7 +25,9 @@ sys.exit("No available iPhone simulator")
 ')"
 
 echo "Testing on simulator $udid"
+# Boot first so the tests' timing checks don't absorb a cold simulator boot.
+xcrun simctl bootstatus "$udid" -b > /dev/null
+
 xcodebuild test \
     -scheme Breeze \
-    -destination "platform=iOS Simulator,id=$udid" \
-    -quiet
+    -destination "platform=iOS Simulator,id=$udid"
