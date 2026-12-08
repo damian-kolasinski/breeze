@@ -147,12 +147,12 @@ struct MutationScopeTests {
 
         let first = Task {
             let result = try await store.mutate(invalidating("a"))
-            await returns.append(result)
+            returns.append(result)
         }
         #expect(await eventually { source.fetchCount == 2 })
         let second = Task {
             let result = try await store.mutate(invalidating("b"))
-            await returns.append(result)
+            returns.append(result)
         }
         #expect(await eventually { performed.suffixes == ["a", "b"] && source.fetchCount == 3 })
         #expect(await eventually(timeout: 0.2) { !returns.suffixes.isEmpty } == false)

@@ -91,7 +91,7 @@ struct QueryRetryTests {
         #expect(await eventually { recorder.states.last?.data == "first" })
         source.error = TestError()
         sleeper.isHeld = true
-        Task { try await store.refetch(query()) }
+        _ = Task { try await store.refetch(query()) }
         #expect(await eventually { sleeper.delays == [1] })
         source.error = nil
         source.value = "second"
