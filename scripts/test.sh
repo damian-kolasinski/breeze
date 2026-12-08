@@ -6,14 +6,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 udid="$(xcrun simctl list devices available --json | python3 -c '
-import json, sys
+import json, re, sys
 
 devices = json.load(sys.stdin)["devices"]
-runtimes = sorted(
-    (r for r in devices if ".SimRuntime.iOS-" in r),
-    key=lambda r: [int(p) for p in r.rsplit("iOS-", 1)[1].split("-")],
-    reverse=True,
-)
+
+# Runtime identifiers look like ...SimRuntime.iOS-27-2, sometimes with a suffix after the version.
+def version(runtime):
+    match = re.search(r"\.SimRuntime\.iOS-(\d+(?:-\d+)*)", runtime)
+    return [int(part) for part in match.group(1).split("-")] if match else None
+
+runtimes = sorted((r for r in devices if version(r)), key=version, reverse=True)
 for runtime in runtimes:
     for device in devices[runtime]:
         if device["name"].startswith("iPhone"):
