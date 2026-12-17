@@ -1,6 +1,13 @@
 @MainActor
 public protocol QueryCache: Sendable {
     func observe<Value>(_ query: Query<Value>, refetchesOnTriggers: Bool) -> AsyncStream<QueryState<Value>>
+    func observe<Value>(
+        _ query: Query<Value>,
+        mutations filter: MutationFilter,
+        refetchesOnTriggers: Bool
+    ) -> AsyncStream<(QueryState<Value>, [MutationRecord])>
+    func observeMutations(_ filter: MutationFilter) -> AsyncStream<[MutationRecord]>
+    func mutations(matching filter: MutationFilter) -> [MutationRecord]
     @discardableResult
     func refetch<Value>(_ query: Query<Value>) async throws -> Value
     func fetch<Value>(_ query: Query<Value>, ifStale: StaleRead) async throws -> Value
@@ -16,6 +23,13 @@ public protocol QueryCache: Sendable {
 extension QueryCache {
     public func observe<Value>(_ query: Query<Value>) -> AsyncStream<QueryState<Value>> {
         observe(query, refetchesOnTriggers: true)
+    }
+
+    public func observe<Value>(
+        _ query: Query<Value>,
+        mutations filter: MutationFilter
+    ) -> AsyncStream<(QueryState<Value>, [MutationRecord])> {
+        observe(query, mutations: filter, refetchesOnTriggers: true)
     }
 
     public func invalidate(_ filter: QueryFilter) async {
