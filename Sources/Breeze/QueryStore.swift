@@ -5,6 +5,7 @@ public final class QueryStore: QueryCache {
     private struct Entry {
         var data: (any Sendable)?
         var dataUpdatedAt: Date?
+        var dataRevision: Int?
         var error: (any Error)?
         var staleAfter: TimeInterval
         var expiresAfter: TimeInterval
@@ -48,16 +49,52 @@ public final class QueryStore: QueryCache {
         let turn: CheckedContinuation<Bool, Never>
     }
 
+    private struct TrackedMutation {
+        let id: UUID
+        let key: MutationKey
+        let payload: (any Sendable)?
+        let retention: MutationRetention
+        let submittedAt: Date
+        var status: MutationStatus
+        var settledAt: Date?
+        var settledRevision: Int?
+        var result: (any Sendable)?
+        var expiresAt: Date?
+
+        var record: MutationRecord {
+            MutationRecord(
+                id: id,
+                key: key,
+                status: status,
+                submittedAt: submittedAt,
+                settledAt: settledAt,
+                settledRevision: settledRevision,
+                payload: payload,
+                result: result
+            )
+        }
+    }
+
+    private struct MutationObserver {
+        let filter: MutationFilter
+        let emit: ([MutationRecord]) -> Void
+        let finish: () -> Void
+    }
+
     private var entries: [QueryKey: Entry] = [:]
     private var observers: [QueryKey: [UUID: Observer]] = [:]
     private var deadlines: [QueryKey: Task<Void, Never>] = [:]
     private var optimisticLayers: [OptimisticLayer] = []
+    private var trackedMutations: [TrackedMutation] = []
+    private var mutationObservers: [UUID: MutationObserver] = [:]
+    private var mutationDeadlines: [UUID: Task<Void, Never>] = [:]
     private var waitingMutations: [String: [WaitingMutation]] = [:]
     private var invalidations: [QueryFilter: Date] = [:]
     private var longestExpiry: TimeInterval = 0
     private var pendingWrites: Task<Void, Never>?
     private var lastGeneration = 0
     private var lastRevision = 0
+    private var notificationEpoch = 0
     private var isClosed = false
     private var triggerListeners: [Task<Void, Never>] = []
     private let cacheDisk: QueryDiskStorage
@@ -96,6 +133,7 @@ public final class QueryStore: QueryCache {
 
     deinit {
         triggerListeners.forEach { $0.cancel() }
+        mutationDeadlines.values.forEach { $0.cancel() }
     }
 
     public func observe<Value>(_ query: Query<Value>, refetchesOnTriggers: Bool) -> AsyncStream<QueryState<Value>> {
@@ -112,6 +150,76 @@ public final class QueryStore: QueryCache {
             finish: { continuation.finish() }
         ))
         return stream
+    }
+
+    public func observe<Value>(
+        _ query: Query<Value>,
+        mutations filter: MutationFilter,
+        refetchesOnTriggers: Bool
+    ) -> AsyncStream<(QueryState<Value>, [MutationRecord])> {
+        let (stream, continuation) = AsyncStream.makeStream(of: (QueryState<Value>, [MutationRecord]).self)
+        guard !isClosed else {
+            continuation.finish()
+            return stream
+        }
+        let queryObserverID = UUID()
+        let mutationObserverID = UUID()
+        let key = query.key
+        let policy = query.policy
+        var lastEmittedEpoch: Int?
+        discardExpiredMutations()
+        continuation.onTermination = { [weak self] _ in
+            Task { @MainActor in
+                self?.unsubscribe(queryObserverID, from: key)
+                self?.unsubscribeMutations(mutationObserverID)
+            }
+        }
+        mutationObservers[mutationObserverID] = MutationObserver(
+            filter: filter,
+            emit: { [weak self, now] records in
+                guard let self, lastEmittedEpoch != self.notificationEpoch,
+                      let snapshot = self.snapshot(of: key) else { return }
+                lastEmittedEpoch = self.notificationEpoch
+                continuation.yield((QueryState(snapshot, policy: policy, now: now()), records))
+            },
+            finish: {}
+        )
+        subscribe(queryObserverID, to: query, observer: Observer(
+            refetchesOnTriggers: refetchesOnTriggers,
+            emit: { [weak self, now] snapshot in
+                guard let self else { return }
+                lastEmittedEpoch = self.notificationEpoch
+                continuation.yield((QueryState(snapshot, policy: policy, now: now()), self.currentMutations(matching: filter)))
+            },
+            finish: { continuation.finish() }
+        ))
+        return stream
+    }
+
+    public func observeMutations(_ filter: MutationFilter) -> AsyncStream<[MutationRecord]> {
+        let (stream, continuation) = AsyncStream.makeStream(of: [MutationRecord].self)
+        guard !isClosed else {
+            continuation.finish()
+            return stream
+        }
+        let id = UUID()
+        discardExpiredMutations()
+        continuation.onTermination = { [weak self] _ in
+            Task { @MainActor in self?.unsubscribeMutations(id) }
+        }
+        mutationObservers[id] = MutationObserver(
+            filter: filter,
+            emit: { continuation.yield($0) },
+            finish: { continuation.finish() }
+        )
+        continuation.yield(currentMutations(matching: filter))
+        return stream
+    }
+
+    public func mutations(matching filter: MutationFilter) -> [MutationRecord] {
+        guard !isClosed else { return [] }
+        discardExpiredMutations()
+        return currentMutations(matching: filter)
     }
 
     @discardableResult
@@ -176,13 +284,33 @@ public final class QueryStore: QueryCache {
             return try await Self.run(mutation.perform)
         }
         let id = UUID()
-        let replacedUpdates = mutation.scope.map { replaceWaitingMutations(in: $0) } ?? []
+        notificationEpoch += 1
+        let replaced = mutation.scope.map { replaceWaitingMutations(in: $0) } ?? (updates: [], mutationKeys: [])
         optimisticLayers.append(OptimisticLayer(id: id, updates: mutation.optimisticUpdates, revision: lastRevision))
-        notifyEntries(matching: (replacedUpdates + mutation.optimisticUpdates).map(\.filter))
+        if let key = mutation.key {
+            trackedMutations.append(TrackedMutation(
+                id: id,
+                key: key,
+                payload: mutation.payload,
+                retention: mutation.retention,
+                submittedAt: now(),
+                status: .pending
+            ))
+        }
+        notifyEntries(matching: (replaced.updates + mutation.optimisticUpdates).map(\.filter))
+        let changedMutationKeys = replaced.mutationKeys + (mutation.key.map { [$0] } ?? [])
+        if !changedMutationKeys.isEmpty {
+            notifyMutationObservers(for: changedMutationKeys)
+        }
         if let scope = mutation.scope {
             guard await takeTurn(id, in: scope) else { throw CancellationError() }
             guard isCurrent(), !isClosed else {
+                notificationEpoch += 1
+                let removedKey = removeTrackedMutation(id)
                 _ = settleMutation(id, commits: false, invalidating: [])
+                if !isClosed, let removedKey {
+                    notifyMutationObservers(for: [removedKey])
+                }
                 endTurn(in: scope)
                 throw CancellationError()
             }
@@ -197,7 +325,17 @@ public final class QueryStore: QueryCache {
             outcome = .failure(error)
         }
         let succeeded = if case .success = outcome { true } else { false }
-        let refetches = settleMutation(id, commits: succeeded, invalidating: mutation.invalidates)
+        let refetches: [QueryKey: Task<FetchOutcome, Never>]
+        if !isClosed {
+            notificationEpoch += 1
+            let settledKey = settleTrackedMutation(id, outcome: outcome)
+            refetches = settleMutation(id, commits: succeeded, invalidating: mutation.invalidates)
+            if let settledKey {
+                notifyMutationObservers(for: [settledKey])
+            }
+        } else {
+            refetches = [:]
+        }
         if let scope = mutation.scope {
             endTurn(in: scope)
         }
@@ -242,12 +380,18 @@ public final class QueryStore: QueryCache {
         entries.values.forEach { $0.fetchTask?.cancel() }
         entries.removeAll()
         optimisticLayers.removeAll()
+        trackedMutations.removeAll()
+        mutationDeadlines.values.forEach { $0.cancel() }
+        mutationDeadlines.removeAll()
         invalidations.removeAll()
         deadlines.values.forEach { $0.cancel() }
         deadlines.removeAll()
         let closedObservers = observers.values.flatMap(\.values)
         observers.removeAll()
         closedObservers.forEach { $0.finish() }
+        let closedMutationObservers = Array(mutationObservers.values)
+        mutationObservers.removeAll()
+        closedMutationObservers.forEach { $0.finish() }
         triggerListeners.forEach { $0.cancel() }
         triggerListeners.removeAll()
     }
@@ -260,6 +404,7 @@ public final class QueryStore: QueryCache {
         entry.revision = lastRevision
         entry.data = value
         entry.dataUpdatedAt = now()
+        entry.dataRevision = lastRevision
         entry.error = nil
         entry.isInvalidated = false
         entry.encode = query.encode
@@ -333,6 +478,7 @@ public final class QueryStore: QueryCache {
         var entry = entries[key] ?? Entry(policy: query.policy)
         entry.data = restored.value
         entry.dataUpdatedAt = restored.fetchedAt
+        entry.dataRevision = 0
         entry.persistedAt = restored.fetchedAt
         entry.isPersistedAsInvalidated = restored.isInvalidated
         entry.isInvalidated = restored.isInvalidated || invalidations.contains { filter, invalidatedAt in
@@ -345,6 +491,7 @@ public final class QueryStore: QueryCache {
         guard var entry = entries[key], isExpired(entry) else { return }
         entry.data = nil
         entry.dataUpdatedAt = nil
+        entry.dataRevision = nil
         entries[key] = entry
     }
 
@@ -371,6 +518,7 @@ public final class QueryStore: QueryCache {
         entry.fetchTask?.cancel()
         lastGeneration += 1
         let generation = lastGeneration
+        let startedRevision = lastRevision
         entry.generation = generation
         entry.isFetching = true
         entry.staleAfter = query.policy.staleAfter
@@ -385,7 +533,7 @@ public final class QueryStore: QueryCache {
             guard entries[key]?.generation == generation else { return .superseded }
             switch result {
             case .success(let fetched):
-                return .succeeded(complete(query, generation: generation, value: fetched))
+                return .succeeded(complete(query, generation: generation, startedRevision: startedRevision, value: fetched))
             case .failure(let error):
                 fail(key, generation: generation, with: error)
                 return .failed(error)
@@ -443,7 +591,7 @@ public final class QueryStore: QueryCache {
         return value
     }
 
-    private func complete<Value>(_ query: Query<Value>, generation: Int, value: Value) -> Value? {
+    private func complete<Value>(_ query: Query<Value>, generation: Int, startedRevision: Int, value: Value) -> Value? {
         let key = query.key
         guard !isClosed, var entry = entries[key], entry.generation == generation else { return nil }
         entry.isFetching = false
@@ -454,6 +602,7 @@ public final class QueryStore: QueryCache {
         lastRevision += 1
         entry.revision = lastRevision
         entry.dataUpdatedAt = fetchedAt
+        entry.dataRevision = startedRevision
         entry.isInvalidated = false
         let wasPersistedWhileFresh = entry.persistedAt.map { fetchedAt.timeIntervalSince($0) < query.policy.staleAfter } ?? false
         let isPersistedCopyCurrent = previous == value && wasPersistedWhileFresh && entry.isPersistedAsInvalidated == entry.isInvalidated
@@ -509,14 +658,141 @@ public final class QueryStore: QueryCache {
         }
     }
 
-    private func replaceWaitingMutations(in scope: MutationScope) -> [QueryUpdate] {
-        guard scope.order == .latestWins, let waiting = waitingMutations[scope.id], !waiting.isEmpty else { return [] }
+    private func replaceWaitingMutations(in scope: MutationScope) -> (updates: [QueryUpdate], mutationKeys: [MutationKey]) {
+        guard scope.order == .latestWins, let waiting = waitingMutations[scope.id], !waiting.isEmpty else {
+            return ([], [])
+        }
         waitingMutations[scope.id] = []
         let replacedIDs = Set(waiting.map(\.id))
         let replacedUpdates = optimisticLayers.filter { replacedIDs.contains($0.id) }.flatMap(\.updates)
         optimisticLayers.removeAll { replacedIDs.contains($0.id) }
+        let replacedMutationKeys = trackedMutations.filter { replacedIDs.contains($0.id) }.map(\.key)
+        trackedMutations.removeAll { replacedIDs.contains($0.id) }
+        for id in replacedIDs {
+            mutationDeadlines.removeValue(forKey: id)?.cancel()
+        }
         waiting.forEach { $0.turn.resume(returning: false) }
-        return replacedUpdates
+        return (replacedUpdates, replacedMutationKeys)
+    }
+
+    private func unsubscribeMutations(_ id: UUID) {
+        mutationObservers[id] = nil
+    }
+
+    private func removeTrackedMutation(_ id: UUID) -> MutationKey? {
+        mutationDeadlines.removeValue(forKey: id)?.cancel()
+        guard let index = trackedMutations.firstIndex(where: { $0.id == id }) else { return nil }
+        return trackedMutations.remove(at: index).key
+    }
+
+    private func settleTrackedMutation<Result: Sendable>(_ id: UUID, outcome: Swift.Result<Result, any Error>) -> MutationKey? {
+        guard let index = trackedMutations.firstIndex(where: { $0.id == id }) else { return nil }
+        let key = trackedMutations[index].key
+        let retention = trackedMutations[index].retention
+        switch (outcome, retention) {
+        case (_, .whilePending), (.failure, .latestSucceededPerKey):
+            trackedMutations.remove(at: index)
+            mutationDeadlines.removeValue(forKey: id)?.cancel()
+        case (.success(let value), .latestSucceededPerKey):
+            lastRevision += 1
+            trackedMutations[index].status = .succeeded
+            trackedMutations[index].settledAt = now()
+            trackedMutations[index].settledRevision = lastRevision
+            trackedMutations[index].result = value
+            trackedMutations[index].expiresAt = nil
+            let supersededIDs = trackedMutations.compactMap { mutation in
+                mutation.id != id && mutation.key == key && mutation.settledRevision != nil ? mutation.id : nil
+            }
+            for supersededID in supersededIDs {
+                mutationDeadlines.removeValue(forKey: supersededID)?.cancel()
+            }
+            trackedMutations.removeAll { supersededIDs.contains($0.id) }
+        case (.success(let value), .afterSettlement(let duration)):
+            guard duration > 0 else {
+                trackedMutations.remove(at: index)
+                mutationDeadlines.removeValue(forKey: id)?.cancel()
+                return key
+            }
+            lastRevision += 1
+            let settledAt = now()
+            trackedMutations[index].status = .succeeded
+            trackedMutations[index].settledAt = settledAt
+            trackedMutations[index].settledRevision = lastRevision
+            trackedMutations[index].result = value
+            trackedMutations[index].expiresAt = duration.isFinite ? settledAt.addingTimeInterval(duration) : nil
+            scheduleMutationDeadline(for: id)
+        case (.failure(let error), .afterSettlement(let duration)):
+            guard duration > 0 else {
+                trackedMutations.remove(at: index)
+                mutationDeadlines.removeValue(forKey: id)?.cancel()
+                return key
+            }
+            lastRevision += 1
+            let settledAt = now()
+            trackedMutations[index].status = .failed(error)
+            trackedMutations[index].settledAt = settledAt
+            trackedMutations[index].settledRevision = lastRevision
+            trackedMutations[index].result = nil
+            trackedMutations[index].expiresAt = duration.isFinite ? settledAt.addingTimeInterval(duration) : nil
+            scheduleMutationDeadline(for: id)
+        }
+        return key
+    }
+
+    private func isExpired(_ mutation: TrackedMutation) -> Bool {
+        guard let expiresAt = mutation.expiresAt else { return false }
+        return now() >= expiresAt
+    }
+
+    private func discardExpiredMutations() {
+        var expiredKeys: [MutationKey] = []
+        trackedMutations.removeAll { mutation in
+            guard isExpired(mutation) else { return false }
+            mutationDeadlines.removeValue(forKey: mutation.id)?.cancel()
+            expiredKeys.append(mutation.key)
+            return true
+        }
+        if !expiredKeys.isEmpty {
+            notificationEpoch += 1
+            notifyMutationObservers(for: expiredKeys)
+        }
+    }
+
+    private func currentMutations(matching filter: MutationFilter) -> [MutationRecord] {
+        trackedMutations.compactMap { mutation in
+            guard !isExpired(mutation), filter.matches(mutation.key) else { return nil }
+            return mutation.record
+        }
+    }
+
+    private func notifyMutationObservers(for keys: [MutationKey]) {
+        guard !keys.isEmpty else { return }
+        for observer in mutationObservers.values where keys.contains(where: { observer.filter.matches($0) }) {
+            observer.emit(currentMutations(matching: observer.filter))
+        }
+    }
+
+    private func scheduleMutationDeadline(for id: UUID) {
+        mutationDeadlines.removeValue(forKey: id)?.cancel()
+        guard let mutation = trackedMutations.first(where: { $0.id == id }),
+              let expiresAt = mutation.expiresAt else { return }
+        let delay = max(0, expiresAt.timeIntervalSince(now()))
+        let maxSleepSeconds: TimeInterval = 1_000_000_000
+        guard delay < maxSleepSeconds else { return }
+        mutationDeadlines[id] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.expireMutation(id)
+        }
+    }
+
+    private func expireMutation(_ id: UUID) {
+        mutationDeadlines[id] = nil
+        guard let index = trackedMutations.firstIndex(where: { $0.id == id }),
+              isExpired(trackedMutations[index]) else { return }
+        let key = trackedMutations.remove(at: index).key
+        notificationEpoch += 1
+        notifyMutationObservers(for: [key])
     }
 
     private func takeTurn(_ id: UUID, in scope: MutationScope) async -> Bool {
@@ -630,6 +906,7 @@ public final class QueryStore: QueryCache {
         return QuerySnapshot(
             data: data,
             dataUpdatedAt: entry.dataUpdatedAt,
+            dataRevision: data == nil ? nil : entry.dataRevision,
             error: entry.error,
             isFetching: entry.isFetching,
             isInvalidated: entry.isInvalidated

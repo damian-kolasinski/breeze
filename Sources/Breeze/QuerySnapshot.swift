@@ -3,6 +3,7 @@ import Foundation
 struct QuerySnapshot: Sendable {
     let data: (any Sendable)?
     let dataUpdatedAt: Date?
+    let dataRevision: Int?
     let error: (any Error)?
     let isFetching: Bool
     let isInvalidated: Bool
@@ -16,7 +17,8 @@ extension QueryState {
             dataUpdatedAt: data == nil ? nil : snapshot.dataUpdatedAt,
             error: snapshot.error,
             isFetching: snapshot.isFetching,
-            isStale: snapshot.isInvalidated || (snapshot.dataUpdatedAt.map { now.timeIntervalSince($0) >= policy.staleAfter } ?? true)
+            isStale: snapshot.isInvalidated || (snapshot.dataUpdatedAt.map { now.timeIntervalSince($0) >= policy.staleAfter } ?? true),
+            dataRevision: data == nil ? nil : snapshot.dataRevision
         )
     }
 }
